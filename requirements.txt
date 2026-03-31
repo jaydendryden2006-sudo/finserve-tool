@@ -3,3 +3,6 @@ google-generativeai
 pandas
 pdfplumber
 openpyxl
+pytesseract
+pdf2image
+Pillow

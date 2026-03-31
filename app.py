@@ -2,6 +2,9 @@ import streamlit as st
 import google.generativeai as genai
 import pandas as pd
 import pdfplumber
+import pytesseract
+from pdf2image import convert_from_bytes
+from PIL import Image
 import io
 import re
 
@@ -44,15 +47,46 @@ with st.sidebar:
 
 # --- 4. CORE FUNCTIONS ---
 
+def is_scanned_pdf(uploaded_file):
+    """Detect whether a PDF is scanned (image-based) or text-based.
+    Returns True if fewer than 20% of pages contain extractable text."""
+    uploaded_file.seek(0)
+    text_pages = 0
+    total_pages = 0
+    with pdfplumber.open(uploaded_file) as pdf:
+        total_pages = len(pdf.pages)
+        for page in pdf.pages:
+            text = page.extract_text()
+            if text and len(text.strip()) > 30:
+                text_pages += 1
+    uploaded_file.seek(0)
+    if total_pages == 0:
+        return True
+    return (text_pages / total_pages) < 0.2
+
+
 def extract_text_from_pdf(uploaded_file):
-    """Physically pulls text from the PDF using Plumber."""
+    """Pulls text from a text-based PDF using pdfplumber."""
     all_text = ""
+    uploaded_file.seek(0)
     with pdfplumber.open(uploaded_file) as pdf:
         for page in pdf.pages:
-            # We add a page marker for the AI
             text = page.extract_text()
             if text:
                 all_text += text + "\n--- PAGE BREAK ---\n"
+    return all_text
+
+
+def extract_text_from_scanned_pdf(uploaded_file):
+    """Extracts text from a scanned/image-based PDF using OCR (Tesseract)."""
+    uploaded_file.seek(0)
+    pdf_bytes = uploaded_file.read()
+    images = convert_from_bytes(pdf_bytes, dpi=300)
+    all_text = ""
+    for img in images:
+        text = pytesseract.image_to_string(img)
+        if text:
+            all_text += text + "\n--- PAGE BREAK ---\n"
     return all_text
 
 def clean_amount(amount_str):
@@ -122,52 +156,70 @@ def ai_process(text_chunk, mode, key):
 st.title("FINSERVE 3.0 PRO")
 st.caption("CLOUD-BASED AUDIT & ALLOCATION ENGINE")
 
-uploaded_file = st.file_uploader("Drop Statement Here", type="pdf")
+uploaded_files = st.file_uploader(
+    "Drop Statement(s) Here", type="pdf", accept_multiple_files=True
+)
 
-if uploaded_file and st.button("EXECUTE AUDIT"):
+if uploaded_files and st.button("EXECUTE AUDIT"):
     if not api_key:
         st.error("Please enter API Key in sidebar.")
     else:
+        all_rows = []
         status = st.empty()
         bar = st.progress(0)
+        total_files = len(uploaded_files)
+
+        for file_idx, uploaded_file in enumerate(uploaded_files):
+            status.write(f"📂 Analysing file {file_idx + 1}/{total_files}: {uploaded_file.name}")
+
+            # A. DETECT PDF TYPE & EXTRACT TEXT
+            scanned = is_scanned_pdf(uploaded_file)
+            if scanned:
+                status.write(f"🔍 Scanned PDF detected — running OCR on {uploaded_file.name}...")
+                raw_text = extract_text_from_scanned_pdf(uploaded_file)
+            else:
+                status.write(f"📄 Text-based PDF detected — extracting from {uploaded_file.name}...")
+                raw_text = extract_text_from_pdf(uploaded_file)
+
+            if not raw_text.strip():
+                st.warning(f"No text could be extracted from {uploaded_file.name}. Skipping.")
+                continue
         
-        # A. EXTRACT TEXT
-        status.write("📂 Reading PDF Physics...")
-        raw_text = extract_text_from_pdf(uploaded_file)
-        
-        # B. BATCH PROCESSING
-        chunks = [raw_text[i:i+4000] for i in range(0, len(raw_text), 4000)] # Split by character count approx to batch size
-        total_chunks = len(chunks)
-        
-        all_rows = []
-        
-        for i, chunk in enumerate(chunks):
-            status.write(f"🧠 Auditing Sector {i+1} of {total_chunks}...")
-            
-            try:
-                result_text = ai_process(chunk, bank_mode, api_key)
-                
-                # C. PARSING RESULT
-                lines = result_text.split('\n')
-                for line in lines:
-                    if '|' in line and 'Date' not in line:
-                        parts = line.split('|')
-                        if len(parts) >= 3:
-                            # Strict date check
-                            d_raw = parts[0].strip()
-                            desc_raw = parts[1].strip()
-                            amt_raw = parts[2].strip()
-                            
-                            # Clean Math using Python
-                            final_amt = clean_amount(amt_raw)
-                            
-                            if final_amt != 0.0:
-                                all_rows.append({"Date": d_raw, "Description": desc_raw, "Amount": final_amt})
-                                
-            except Exception as e:
-                st.warning(f"Error in batch {i}: {e}")
-            
-            bar.progress((i + 1) / total_chunks)
+            # B. BATCH PROCESSING
+            chunks = [raw_text[i:i+4000] for i in range(0, len(raw_text), 4000)]
+            total_chunks = len(chunks)
+
+            for i, chunk in enumerate(chunks):
+                status.write(f"🧠 Auditing Sector {i+1}/{total_chunks} of {uploaded_file.name}...")
+
+                try:
+                    result_text = ai_process(chunk, bank_mode, api_key)
+
+                    # C. PARSING RESULT
+                    lines = result_text.split('\n')
+                    for line in lines:
+                        if '|' in line and 'Date' not in line:
+                            parts = line.split('|')
+                            if len(parts) >= 3:
+                                d_raw = parts[0].strip()
+                                desc_raw = parts[1].strip()
+                                amt_raw = parts[2].strip()
+
+                                final_amt = clean_amount(amt_raw)
+
+                                if final_amt != 0.0:
+                                    all_rows.append({
+                                        "File": uploaded_file.name,
+                                        "Date": d_raw,
+                                        "Description": desc_raw,
+                                        "Amount": final_amt,
+                                    })
+
+                except Exception as e:
+                    st.warning(f"Error in batch {i} of {uploaded_file.name}: {e}")
+
+                overall_progress = (file_idx * total_chunks + i + 1) / (total_files * max(total_chunks, 1))
+                bar.progress(min(overall_progress, 1.0))
 
         # D. DISPLAY & DOWNLOAD
         if all_rows:
@@ -187,14 +239,25 @@ if uploaded_file and st.button("EXECUTE AUDIT"):
             
             # Preview
             st.dataframe(df, use_container_width=True)
-            
+
             # CSV Download
             csv_data = df.to_csv(index=False).encode('utf-8')
             st.download_button(
-                label="📥 DOWNLOAD OFFICIAL LEDGER",
+                label="📥 DOWNLOAD OFFICIAL LEDGER (CSV)",
                 data=csv_data,
                 file_name=f"Finserve_Audit_{bank_mode}.csv",
-                mime="text/csv"
+                mime="text/csv",
+            )
+
+            # Excel Download
+            excel_buffer = io.BytesIO()
+            df.to_excel(excel_buffer, index=False, engine="openpyxl")
+            excel_buffer.seek(0)
+            st.download_button(
+                label="📥 DOWNLOAD OFFICIAL LEDGER (EXCEL)",
+                data=excel_buffer,
+                file_name=f"Finserve_Audit_{bank_mode}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
         else:
             st.error("No data could be extracted. Please check the PDF quality.")

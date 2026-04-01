@@ -87,43 +87,81 @@ def pdf_pages_to_images(uploaded_file, dpi=200):
     return images
 
 
-def convert_with_gemini_vision(page_images, bank_type, key, status_callback=None):
+def convert_with_gemini_vision(page_images, bank_type, key):
     """Send PDF page images directly to Gemini Vision for structured CSV extraction.
-    This is far more accurate than OCR+text because Gemini can SEE the actual table layout."""
+    Processes ONE page at a time for maximum accuracy."""
 
     genai.configure(api_key=key)
-    model = genai.GenerativeModel("gemini-2.0-flash")
+    model = genai.GenerativeModel(
+        "gemini-2.0-flash",
+        generation_config=genai.GenerationConfig(temperature=0)
+    )
 
-    prompt = f"""You are a bank statement data extractor. I am showing you images of a {bank_type} bank statement.
+    prompt = f"""Look at this image of a {bank_type} bank statement page. Extract ONLY the transaction data that is VISIBLE in this image.
 
-CRITICAL RULES - YOU MUST FOLLOW ALL OF THESE:
-1. PRESERVE THE EXACT COLUMN LAYOUT from the original bank statement. Do NOT merge, rename, or remove any columns.
-2. Include ALL columns that appear in the statement - Date, Description, Debit, Credit, Fee, Balance, Reference, etc. - whatever columns the bank statement has.
-3. Keep the Balance column if it exists - this is essential for verification.
-4. Output ONLY valid CSV data with a header row and data rows. No markdown, no code blocks, no explanations, no commentary.
-5. Use comma as delimiter. If a field contains commas, wrap it in double quotes.
-6. Numbers must be plain numbers without currency symbols or spaces. Example: 15000.00 not R 15,000.00 and not R15000.00
-7. Negative amounts should use a minus sign: -5500.00
-8. Dates should be in DD/MM/YYYY format.
-9. Every single transaction row from the statement MUST be included. Do not skip any rows.
-10. Do NOT add any rows that are not in the original statement.
-11. If the statement has separate Debit and Credit columns, keep them as separate columns - do NOT merge them into one Amount column.
-12. If there are bank fees shown, include them as they appear in the statement.
-13. Opening and closing balances should be included if shown in the statement.
-14. Read the numbers VERY carefully from the image. Double-check each amount. Getting the numbers right is critical.
+YOU MUST FOLLOW THESE RULES EXACTLY:
+- ONLY extract data you can ACTUALLY SEE in the image. Do NOT guess, infer, or make up any data.
+- If you cannot clearly read a number, write it exactly as you see it.
+- Do NOT invent transactions. Do NOT add rows that are not visible.
+- Do NOT change any numbers. Copy them EXACTLY as printed on the statement.
+- Keep the EXACT same columns as the bank statement shows. If it has Date, Description, Debit, Credit, Balance - use those exact columns.
+- Do NOT merge columns. If Debit and Credit are separate columns, keep them separate.
+- Output ONLY CSV data. No markdown, no code blocks, no commentary, no explanations.
+- Use comma as the delimiter.
+- Remove currency symbols (R, ZAR) from numbers but keep the exact numeric value.
+- Remove spaces from within numbers (e.g. "1 250.50" becomes "1250.50").
+- Keep dates in the format shown on the statement.
+- If a cell is empty in the original statement, leave it empty in the CSV.
+- Include the header row ONLY if this appears to be the first page or if column headers are visible.
+- If no transaction data is visible on this page (e.g. it is a cover page or summary), output ONLY the word: NODATA
 
-OUTPUT (CSV only, no other text):"""
+OUTPUT:"""
 
-    # Build the content parts: prompt text + all page images
-    parts = [prompt]
+    all_csv_parts = []
+    header = None
+
     for img_data in page_images:
-        parts.append({
-            "mime_type": "image/png",
-            "data": base64.b64encode(img_data).decode("utf-8")
-        })
+        parts = [
+            prompt,
+            {
+                "mime_type": "image/png",
+                "data": base64.b64encode(img_data).decode("utf-8")
+            }
+        ]
 
-    response = model.generate_content(parts)
-    return response.text
+        response = model.generate_content(parts)
+        page_csv = response.text.strip()
+
+        if page_csv == "NODATA" or not page_csv:
+            continue
+
+        # Clean markdown wrappers
+        if page_csv.startswith("```"):
+            lines = page_csv.split("\n")
+            lines = [l for l in lines if not l.strip().startswith("```")]
+            page_csv = "\n".join(lines).strip()
+
+        if not page_csv:
+            continue
+
+        csv_lines = page_csv.strip().split("\n")
+
+        if header is None:
+            # First page with data - take header + all data
+            header = csv_lines[0]
+            all_csv_parts.append(page_csv)
+        else:
+            # Subsequent pages - skip the header row if it matches
+            first_line = csv_lines[0].lower().strip()
+            if any(kw in first_line for kw in ['date', 'description', 'balance', 'debit', 'credit', 'amount']):
+                # This is a repeated header - skip it
+                remaining = "\n".join(csv_lines[1:])
+                if remaining.strip():
+                    all_csv_parts.append(remaining)
+            else:
+                all_csv_parts.append(page_csv)
+
+    return "\n".join(all_csv_parts)
 
 
 def parse_csv_response(csv_text):
@@ -223,36 +261,13 @@ if uploaded_files and st.button("CONVERT STATEMENTS"):
                     bar.progress((file_idx + 1) / total_files)
                     continue
 
-                # B. SEND TO GEMINI VISION
-                # Process in batches of 5 pages to avoid token limits
-                batch_dfs = []
-                batch_size = 5
+                # B. SEND EACH PAGE TO GEMINI VISION (one at a time for accuracy)
+                status.write(f"\U0001f9e0 Sending {file_name} to Gemini Vision (page by page)...")
 
-                for batch_start in range(0, num_pages, batch_size):
-                    batch_end = min(batch_start + batch_size, num_pages)
-                    batch_images = page_images[batch_start:batch_end]
+                csv_result = convert_with_gemini_vision(page_images, bank_mode, api_key)
+                df = parse_csv_response(csv_result)
 
-                    if num_pages > batch_size:
-                        status.write(
-                            f"\U0001f9e0 Sending pages {batch_start+1}-{batch_end} of {num_pages} "
-                            f"from {file_name} to Gemini Vision..."
-                        )
-                    else:
-                        status.write(f"\U0001f9e0 Sending {file_name} to Gemini Vision for conversion...")
-
-                    csv_result = convert_with_gemini_vision(batch_images, bank_mode, api_key)
-                    batch_df = parse_csv_response(csv_result)
-
-                    if batch_df is not None and not batch_df.empty:
-                        batch_dfs.append(batch_df)
-
-                # Combine batches
-                if batch_dfs:
-                    if len(batch_dfs) == 1:
-                        df = batch_dfs[0]
-                    else:
-                        df = pd.concat(batch_dfs, ignore_index=True)
-
+                if df is not None and not df.empty:
                     df.insert(0, "Source File", file_name)
                     all_dfs.append(df)
                     status.write(f"\u2705 {file_name}: {len(df)} transactions extracted")
